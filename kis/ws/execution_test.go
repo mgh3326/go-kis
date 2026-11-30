@@ -6,8 +6,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
-	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -239,9 +237,9 @@ func TestPlaintextQuoteFrame(t *testing.T) {
 	}
 }
 
-// Execution records with the wrong shape remain visible as events but are not
-// silently interpreted as ledger records.
-func TestExecutionRecordWithWrongFieldCountIsRejected(t *testing.T) {
+// An execution record shorter than the documented leading fields remains
+// visible as an event but is not silently interpreted as a ledger record.
+func TestExecutionRecordTooShortIsRejected(t *testing.T) {
 	if ws.ExecutionFieldCount != 14 {
 		t.Fatalf("ExecutionFieldCount = %d, want 14", ws.ExecutionFieldCount)
 	}
@@ -251,28 +249,58 @@ func TestExecutionRecordWithWrongFieldCountIsRejected(t *testing.T) {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	base := []string{"USERID01", "000000", "0000012345", "0000000000", "01", "0", "0", "0", "005930", "10", "71000", "091000", "0", "2"}
-	for _, count := range []int{13, 15} {
-		t.Run(fmt.Sprintf("%d-fields", count), func(t *testing.T) {
-			fields := slices.Clone(base)
-			if count > len(fields) {
-				fields = append(fields, "extra")
-			} else {
-				fields = fields[:count]
-			}
-			frame := "0|H0STCNI0|001|" + strings.Join(fields, "^")
-			server.conn(t, 0).push(frame)
+	frame := "0|H0STCNI0|001|" + strings.Join(base[:13], "^")
+	server.conn(t, 0).push(frame)
 
-			event := waitEvent(t, conn)
-			if event.Execution != nil {
-				t.Fatalf("Execution = %+v, want nil for %d fields", event.Execution, count)
-			}
-			if event.ExecutionErr == nil || !strings.Contains(event.ExecutionErr.Error(), fmt.Sprintf("%d fields", count)) || !strings.Contains(event.ExecutionErr.Error(), "want 14") {
-				t.Fatalf("ExecutionErr = %v, want an explicit %d-versus-14 error", event.ExecutionErr, count)
-			}
-			if event.TR != ws.TRExecutionLive || len(event.Fields) != count || string(event.Raw) != frame {
-				t.Fatalf("event = %+v, want TR, %d fields, and original Raw", event, count)
-			}
-		})
+	event := waitEvent(t, conn)
+	if event.Execution != nil {
+		t.Fatalf("Execution = %+v, want nil for 13 fields", event.Execution)
+	}
+	if event.ExecutionErr == nil || !strings.Contains(event.ExecutionErr.Error(), "13 fields") || !strings.Contains(event.ExecutionErr.Error(), "at least 14") {
+		t.Fatalf("ExecutionErr = %v, want an explicit 13-versus-at-least-14 error", event.ExecutionErr)
+	}
+	if event.TR != ws.TRExecutionLive || len(event.Fields) != 13 || string(event.Raw) != frame {
+		t.Fatalf("event = %+v, want TR, 13 fields, and original Raw", event)
+	}
+}
+
+// A live H0STCNI0 record is 26 fields wide (KIS sample columns: CUST_ID,
+// ACNT_NO, ODER_NO, OODER_NO, SELN_BYOV_CLS, RCTF_CLS, ODER_KIND, ODER_COND,
+// STCK_SHRN_ISCD, CNTG_QTY, CNTG_UNPR, STCK_CNTG_HOUR, RFUS_YN, CNTG_YN,
+// ACPT_YN, BRNC_NO, ODER_QTY, ACNT_NAME, ORD_COND_PRC, ORD_EXG_GB, POPUP_YN,
+// FILLER, CRDT_CLS, CRDT_LOAN_DATE, CNTG_ISNM40, ODER_PRC). It is interpreted
+// with the same positions as the 14-field prefix; the exact-width contract of
+// 916b7e2 left Execution nil for every live fill.
+func TestRealWidthExecutionRecordIsInterpreted(t *testing.T) {
+	server := newServer()
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: server})
+	for _, tr := range []string{ws.TRExecutionLive, ws.TRExecutionVTS} {
+		if err := conn.Subscribe(context.Background(), tr, "USERID01"); err != nil {
+			t.Fatalf("Subscribe %s: %v", tr, err)
+		}
+	}
+	fields := []string{
+		"USERID01", "1234567801", "0000012345", "0000000000", "02", "0", "00", "0",
+		"005930", "10", "71000", "093015", "0", "2", "2", "00000", "10", "EXAMPLE",
+		"0", "1", "Y", "", "10", "", "SAMSUNG", "71500",
+	}
+	if len(fields) != 26 {
+		t.Fatalf("fixture has %d fields, want 26", len(fields))
+	}
+	for _, tr := range []string{ws.TRExecutionLive, ws.TRExecutionVTS} {
+		frame := "0|" + tr + "|001|" + strings.Join(fields, "^")
+		server.conn(t, 0).push(frame)
+		event := waitEvent(t, conn)
+		if event.ExecutionErr != nil {
+			t.Fatalf("%s: ExecutionErr = %v, want a 26-field record interpreted", tr, event.ExecutionErr)
+		}
+		want := ws.Execution{OrderNo: "0000012345", Symbol: "005930", Side: ws.SideBuy, Qty: "10", Price: "71000", FilledAt: "093015", Filled: "2"}
+		if event.Execution == nil || *event.Execution != want {
+			t.Fatalf("%s: Execution = %+v, want %+v", tr, event.Execution, want)
+		}
+		if len(event.Fields) != 26 || string(event.Raw) != frame {
+			t.Fatalf("%s: event keeps %d fields, want all 26 and the original Raw", tr, len(event.Fields))
+		}
 	}
 }
 

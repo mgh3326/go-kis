@@ -144,26 +144,26 @@ FAIL	github.com/mgh3326/go-kis/kis/ws	3.467s
 
 Reverted; `git status --short` empty.
 
-**M14 — execution field-count guard accepts extra fields** (`kis/ws/execution.go:103`)
+**M14 — execution field-count guard demands an exact width** (`kis/ws/execution.go:106`)
 
-`if len(fields) != ExecutionFieldCount {` → `if len(fields) < ExecutionFieldCount {`.
-The 15-field record is then silently interpreted as a normal execution.
+`if len(fields) < ExecutionFieldCount {` → `if len(fields) != ExecutionFieldCount {`
+(the exact-width contract of 916b7e2, hk 7577). A live 26-field H0STCNI0 record
+is then left uninterpreted, so a consumer that ledgers `Event.Execution` drops
+every real fill.
 
-`TestExecutionRecordWithWrongFieldCountIsRejected` FAILED by assertion:
+`TestRealWidthExecutionRecordIsInterpreted` FAILED by assertion:
 
 ```
-=== RUN   TestExecutionRecordWithWrongFieldCountIsRejected
-=== RUN   TestExecutionRecordWithWrongFieldCountIsRejected/13-fields
-=== RUN   TestExecutionRecordWithWrongFieldCountIsRejected/15-fields
-    execution_test.go:256: Execution = &{OrderNo:0000012345 Symbol:005930 Side:sell Qty:10 Price:71000 FilledAt:091000 Filled:2}, want nil for 15 fields
---- FAIL: TestExecutionRecordWithWrongFieldCountIsRejected (0.00s)
-    --- PASS: TestExecutionRecordWithWrongFieldCountIsRejected/13-fields (0.00s)
-    --- FAIL: TestExecutionRecordWithWrongFieldCountIsRejected/15-fields (0.00s)
+=== RUN   TestExecutionRecordTooShortIsRejected
+--- PASS: TestExecutionRecordTooShortIsRejected (0.00s)
+=== RUN   TestRealWidthExecutionRecordIsInterpreted
+    execution_test.go:295: H0STCNI0: ExecutionErr = ws: execution record has 26 fields, want at least 14, want a 26-field record interpreted
+--- FAIL: TestRealWidthExecutionRecordIsInterpreted (0.00s)
 FAIL
-FAIL	github.com/mgh3326/go-kis/kis/ws	0.446s
+FAIL	github.com/mgh3326/go-kis/kis/ws	0.346s
 ```
 
-Reverted; `git status --short` empty.
+Reverted; `git status --short` shows only this change set.
 
 **M15 — configured event buffer ignored in favour of the default** (`kis/ws/conn.go:176`)
 
