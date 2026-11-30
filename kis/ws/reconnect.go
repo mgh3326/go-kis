@@ -127,7 +127,7 @@ func (c *Conn) resubscribe(generation, attempt int) {
 	subs := slices.Clone(c.subs)
 	c.mu.Unlock()
 
-	restored := 0
+	restored, unrestored := 0, 0
 	for _, s := range subs {
 		if c.generationChanged(generation) {
 			return
@@ -141,14 +141,17 @@ func (c *Conn) resubscribe(generation, attempt int) {
 		if err != nil && c.generationChanged(generation) {
 			return
 		}
-		if sent {
+		switch {
+		case sent && err == nil:
 			restored++
+		case sent:
+			unrestored++
 		}
 	}
 	if c.generationChanged(generation) {
 		return
 	}
-	c.notify(ReconnectInfo{Attempt: attempt, Subscriptions: restored, At: c.clock.Now()})
+	c.notify(ReconnectInfo{Attempt: attempt, Subscriptions: restored, Unrestored: unrestored, At: c.clock.Now()})
 }
 
 // restore re-sends one pair's subscribe frame on the socket of generation and
@@ -225,21 +228,6 @@ func (c *Conn) forget(wait *pendingAck) {
 	defer c.mu.Unlock()
 	if i := slices.Index(c.pending, wait); i >= 0 {
 		c.pending = slices.Delete(c.pending, i, i+1)
-	}
-}
-
-// failPending releases every waiter when the socket dies, so no caller is left
-// blocked on an ACK that can never arrive. The waiters' frames went to the
-// socket that just died, so the reader hands them a socket failure as
-// ErrNotConnected; a protocol verdict that ended the session keeps its own
-// identity.
-func (c *Conn) failPending(err error) {
-	c.mu.Lock()
-	waiters := c.pending
-	c.pending = nil
-	c.mu.Unlock()
-	for _, wait := range waiters {
-		c.resolve(wait, err)
 	}
 }
 

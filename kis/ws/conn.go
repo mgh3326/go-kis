@@ -63,8 +63,14 @@ type Config struct {
 type ReconnectInfo struct {
 	// Attempt counts reconnect attempts since the connection opened.
 	Attempt int
-	// Subscriptions is the number of subscriptions restored on the new socket.
+	// Subscriptions is the number of subscriptions restored on the new socket:
+	// sent and acknowledged with success.
 	Subscriptions int
+	// Unrestored is the number of subscriptions the restore sent but could
+	// not confirm: refused (the pair is dropped from the restore list, as a
+	// refused Subscribe is), timed out, or failed to write. A caller that
+	// needs those streams should subscribe them again.
+	Unrestored int
 	// Stopped reports that the reconnect loop has given up; Events is closed
 	// and no further reconnect will occur.
 	Stopped bool
@@ -133,8 +139,11 @@ type Conn struct {
 	events  chan Event
 	done    chan struct{}
 	stopped chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// closeDone is closed once Close has closed the socket, so a request that
+	// finds the Conn closing reports ErrNotConnected only after that is true.
+	closeDone chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	writeMu sync.Mutex
 
@@ -205,6 +214,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		events:      make(chan Event, buffer),
 		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
+		closeDone:   make(chan struct{}),
 		transport:   transport,
 		key:         key,
 		material:    map[string]aesMaterial{},
@@ -253,50 +263,80 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return errConnClosed
+		return c.closedErr()
 	}
-	transport, approvalKey, generation := c.transport, c.key, c.generation
 	if trType == trTypeSubscribe {
 		c.addSubscription(tr, key)
 	} else {
 		c.removeSubscription(tr, key)
 	}
-	wait := c.expect(tr, key)
 	c.mu.Unlock()
 
-	if err := c.write(ctx, transport, requestFrame(approvalKey, trType, tr, key)); err != nil {
+	// The waiter is registered under writeMu, immediately before the write,
+	// so the pending queue is in wire order: an ACK without tr_key, matched
+	// oldest-first, answers the frame the server actually saw first.
+	c.writeMu.Lock()
+	c.mu.Lock()
+	transport, approvalKey, generation := c.transport, c.key, c.generation
+	var wait *pendingAck
+	if transport != nil {
+		wait = c.expect(tr, key)
+	}
+	c.mu.Unlock()
+	err := error(errNoSocket)
+	if transport != nil {
+		err = transport.Write(ctx, requestFrame(approvalKey, trType, tr, key))
+	}
+	c.writeMu.Unlock()
+	if err != nil {
 		// The request never reached the server, so no ACK will ever match it.
-		c.forget(wait)
+		if wait != nil {
+			c.forget(wait)
+		}
 		c.dropSubscriptionOnFailure(trType, tr, key)
 		return c.notConnected(generation, err)
 	}
-	err := c.await(ctx, wait)
+	err = c.await(ctx, wait)
 	if trType == trTypeSubscribe && isRefusal(err) {
 		c.dropSubscriptionOnFailure(trType, tr, key)
 	}
 	return err
 }
 
-// expect registers a waiter for the ACK of tr/key. It runs under c.mu, in the
-// same critical section that captured the transport.
+// expect registers a waiter for the ACK of tr/key. It runs under writeMu and
+// c.mu, in the critical section that captured the transport for the write.
 func (c *Conn) expect(tr, key string) *pendingAck {
 	wait := &pendingAck{tr: tr, key: key, ch: make(chan error, 1)}
 	c.pending = append(c.pending, wait)
 	return wait
 }
 
-// await waits for wait's ACK, the caller's deadline, or the connection's end.
+// await waits for the ACK of a frame already written, the caller's deadline,
+// or the connection's end.
+//
+// A caller that gives up leaves its waiter queued: the frame is on the wire,
+// so its late ACK must be consumed by this waiter and never resolve a later
+// request for the same pair. The socket's retirement clears it.
 func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
 	select {
 	case err := <-wait.ch:
 		return err
 	case <-ctx.Done():
-		c.forget(wait)
 		return ctx.Err()
 	case <-c.stopped:
 		c.forget(wait)
+		if c.isClosed() {
+			return c.closedErr()
+		}
 		return errConnClosed
 	}
+}
+
+// closedErr waits until Close has closed the socket and reports the Conn
+// closed. Callers must not hold writeMu or c.mu.
+func (c *Conn) closedErr() error {
+	<-c.closeDone
+	return errConnClosed
 }
 
 // notConnected marks a failed write as ErrNotConnected when the socket it went
@@ -311,8 +351,12 @@ func (c *Conn) notConnected(generation int, err error) error {
 		return err
 	}
 	c.mu.Lock()
-	gone := c.closed || c.transport == nil || c.generation != generation
+	closing := c.closed
+	gone := closing || c.transport == nil || c.generation != generation
 	c.mu.Unlock()
+	if closing {
+		<-c.closeDone
+	}
 	if gone {
 		return fmt.Errorf("%w: %w", ErrNotConnected, err)
 	}
@@ -408,6 +452,7 @@ func (c *Conn) Close() error {
 		if transport != nil {
 			_ = transport.Close()
 		}
+		close(c.closeDone)
 	})
 	<-c.stopped
 	return nil
