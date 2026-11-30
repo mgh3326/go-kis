@@ -3,6 +3,7 @@ package ws
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -11,7 +12,8 @@ import (
 // and PINGPONG.
 type ackMessage struct {
 	Header struct {
-		TRID string `json:"tr_id"`
+		TRID  string `json:"tr_id"`
+		TRKey string `json:"tr_key"`
 	} `json:"header"`
 	Body struct {
 		RTCD   string `json:"rt_cd"`
@@ -79,7 +81,7 @@ func (c *Conn) readLoop() error {
 	for {
 		raw, err := transport.Read(c.ctx)
 		if err != nil {
-			c.failPending(err)
+			c.failPending(fmt.Errorf("%w: %w", ErrNotConnected, err))
 			return err
 		}
 		if fatal := c.handle(raw); fatal != nil {
@@ -124,7 +126,7 @@ func (c *Conn) pong(raw []byte) error {
 // waiting for it.
 func (c *Conn) applyAck(message ackMessage) error {
 	tr := message.Header.TRID
-	waiter := c.takePending(tr)
+	waiter := c.takePending(tr, message.Header.TRKey)
 	if tr == "" && waiter != nil {
 		// No tr_id on the ACK: it belongs to the oldest outstanding request.
 		tr = waiter.tr
