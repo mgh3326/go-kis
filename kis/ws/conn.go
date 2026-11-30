@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +30,8 @@ var (
 	errEndpointRequired = errors.New("ws: endpoint is required")
 	errDialerRequired   = errors.New("ws: dialer is required")
 	errApprovalRequired = errors.New("ws: approval provider or client is required")
-	errConnClosed       = errors.New("ws: connection is closed")
+	errConnClosed       = fmt.Errorf("ws: connection is closed: %w", ErrNotConnected)
+	errNoSocket         = fmt.Errorf("ws: no socket while reconnecting: %w", ErrNotConnected)
 )
 
 // Config configures Dial.
@@ -107,10 +109,12 @@ type Stats struct {
 // reconnect restores the same order.
 type subscription struct{ tr, key string }
 
-// pendingAck is one outstanding request waiting for its ACK.
+// pendingAck is one outstanding request waiting for its ACK. Every auction
+// or quote pair of one stream shares its tr, so an ACK is matched by tr and
+// key together; see takePending.
 type pendingAck struct {
-	tr string
-	ch chan error
+	tr, key string
+	ch      chan error
 }
 
 // Conn is a KIS realtime WebSocket connection. It reconnects and resubscribes
@@ -234,7 +238,10 @@ func (c *Conn) Subscribe(ctx context.Context, tr, key string) error {
 }
 
 // Unsubscribe cancels tr/key with a tr_type "2" frame and stops it from being
-// restored on reconnect.
+// restored on reconnect. The pair leaves the restore list before the frame is
+// sent, whatever the outcome, and no restore that is already running brings
+// it back. ErrNotConnected means the pair is gone: the socket that held it is
+// closed.
 func (c *Conn) Unsubscribe(ctx context.Context, tr, key string) error {
 	return c.request(ctx, trTypeUnsubscribe, tr, key)
 }
@@ -251,25 +258,34 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 	} else {
 		c.removeSubscription(tr, key)
 	}
-	wait := &pendingAck{tr: tr, ch: make(chan error, 1)}
-	c.pending = append(c.pending, wait)
+	wait := c.expect(tr, key)
 	c.mu.Unlock()
 
 	if err := c.write(ctx, transport, requestFrame(approvalKey, trType, tr, key)); err != nil {
 		// The request never reached the server, so no ACK will ever match it.
 		c.forget(wait)
 		c.dropSubscriptionOnFailure(trType, tr, key)
-		return err
+		return c.notConnected(transport, err)
 	}
+	err := c.await(ctx, wait)
+	if trType == trTypeSubscribe && isRefusal(err) {
+		c.dropSubscriptionOnFailure(trType, tr, key)
+	}
+	return err
+}
 
+// expect registers a waiter for the ACK of tr/key. It runs under c.mu, in the
+// same critical section that captured the transport.
+func (c *Conn) expect(tr, key string) *pendingAck {
+	wait := &pendingAck{tr: tr, key: key, ch: make(chan error, 1)}
+	c.pending = append(c.pending, wait)
+	return wait
+}
+
+// await waits for wait's ACK, the caller's deadline, or the connection's end.
+func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
 	select {
 	case err := <-wait.ch:
-		if err != nil {
-			var rejected *SubscribeError
-			if errors.As(err, &rejected) {
-				c.dropSubscriptionOnFailure(trType, tr, key)
-			}
-		}
 		return err
 	case <-ctx.Done():
 		c.forget(wait)
@@ -278,6 +294,28 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		c.forget(wait)
 		return errConnClosed
 	}
+}
+
+// notConnected marks a failed write as ErrNotConnected when the socket it went
+// to is no longer the connection's socket: that socket has been closed, so
+// nothing it held survives. A failure on the socket still in use (a write
+// deadline, say) says nothing about the server's state and is returned as is.
+func (c *Conn) notConnected(transport Transport, err error) error {
+	if errors.Is(err, ErrNotConnected) {
+		return err
+	}
+	c.mu.Lock()
+	gone := c.closed || c.transport != transport
+	c.mu.Unlock()
+	if gone {
+		return fmt.Errorf("%w: %w", ErrNotConnected, err)
+	}
+	return err
+}
+
+func isRefusal(err error) bool {
+	var rejected *SubscribeError
+	return errors.As(err, &rejected)
 }
 
 // dropSubscriptionOnFailure removes a subscription the server refused, so a
@@ -307,7 +345,7 @@ func requestFrame(approvalKey, trType, tr, key string) []byte {
 // write serialises all socket writes, including PINGPONG replies.
 func (c *Conn) write(ctx context.Context, transport Transport, data []byte) error {
 	if transport == nil {
-		return errConnClosed
+		return errNoSocket
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -316,12 +354,15 @@ func (c *Conn) write(ctx context.Context, transport Transport, data []byte) erro
 
 // addSubscription runs under c.mu and keeps subscribe order.
 func (c *Conn) addSubscription(tr, key string) {
-	for _, s := range c.subs {
-		if s.tr == tr && s.key == key {
-			return
-		}
+	if c.hasSubscription(tr, key) {
+		return
 	}
 	c.subs = append(c.subs, subscription{tr: tr, key: key})
+}
+
+// hasSubscription runs under c.mu.
+func (c *Conn) hasSubscription(tr, key string) bool {
+	return slices.Contains(c.subs, subscription{tr: tr, key: key})
 }
 
 // removeSubscription runs under c.mu.
