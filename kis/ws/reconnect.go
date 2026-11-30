@@ -180,7 +180,7 @@ func (c *Conn) restore(ctx context.Context, generation int, tr, key string) (sen
 	c.writeMu.Unlock()
 	if err != nil {
 		c.forget(wait)
-		return true, c.notConnected(transport, err)
+		return true, c.notConnected(generation, err)
 	}
 	err = c.await(ctx, wait)
 	if isRefusal(err) {

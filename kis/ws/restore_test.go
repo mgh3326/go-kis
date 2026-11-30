@@ -247,3 +247,68 @@ func TestUnsubscribeTimeoutOnLiveSocketIsNotNotConnected(t *testing.T) {
 		t.Fatalf("Unsubscribe on a silent live socket = %v, want a deadline and not ErrNotConnected", err)
 	}
 }
+
+// uncomparableTransport has value receivers and a slice field, so two of its
+// values cannot be compared with ==. Its writes fail on demand while the
+// socket stays open.
+type uncomparableTransport struct {
+	inner *fakeTransport
+	fail  *atomicFlag
+	_     []byte
+}
+
+type atomicFlag struct {
+	mu  sync.Mutex
+	set bool
+}
+
+func (f *atomicFlag) on() { f.mu.Lock(); f.set = true; f.mu.Unlock() }
+func (f *atomicFlag) get() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.set
+}
+
+var errWriteDeadline = errors.New("write deadline")
+
+func (t uncomparableTransport) Read(ctx context.Context) ([]byte, error) { return t.inner.Read(ctx) }
+func (t uncomparableTransport) Write(ctx context.Context, data []byte) error {
+	if t.fail.get() {
+		return errWriteDeadline
+	}
+	return t.inner.Write(ctx, data)
+}
+func (t uncomparableTransport) WriteControl(ctx context.Context, kind int, data []byte) error {
+	return t.inner.WriteControl(ctx, kind, data)
+}
+func (t uncomparableTransport) Close() error { return t.inner.Close() }
+
+type uncomparableDialer struct {
+	server *scriptedServer
+	fail   *atomicFlag
+}
+
+func (d uncomparableDialer) Dial(ctx context.Context, endpoint string) (ws.Transport, error) {
+	inner, err := d.server.Dial(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return uncomparableTransport{inner: inner.(*fakeTransport), fail: d.fail}, nil
+}
+
+// A write that fails on the socket still in use is returned as is, even for
+// an injected Transport whose values are not comparable (review r4738784221:
+// comparing Transport values panicked).
+func TestWriteFailureOnLiveUncomparableTransport(t *testing.T) {
+	server := newServer()
+	fail := &atomicFlag{}
+	conn := dialTest(t, ws.Config{Approval: &staticProvider{key: "k"}, Dialer: uncomparableDialer{server: server, fail: fail}, Clock: &testClock{}})
+	if err := conn.Subscribe(context.Background(), ws.TRQuotePrice, "005930"); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	fail.on()
+	err := conn.Unsubscribe(context.Background(), ws.TRQuotePrice, "005930")
+	if !errors.Is(err, errWriteDeadline) || errors.Is(err, ws.ErrNotConnected) {
+		t.Fatalf("Unsubscribe on a live socket whose write failed = %v, want the write error and not ErrNotConnected", err)
+	}
+}
