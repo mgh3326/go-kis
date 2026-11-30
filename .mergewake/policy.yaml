@@ -1,0 +1,13 @@
+version: 1
+enabled: true
+required_checks:
+  - test
+blocking:
+  - paths: ['kis/**', 'internal/**']
+    reason: The client signs requests, holds tokens and parses broker responses; consumers (fillwire) place and read orders through it.
+  - paths: ['.github/workflows/**', '.mergewake/**', 'go.mod', 'go.sum']
+    reason: Verification, dependency and policy changes can bypass recovery controls.
+review_gate:
+  land: graded
+fast_lane:
+  max_changed_lines: 50
