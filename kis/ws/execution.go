@@ -34,9 +34,11 @@ const (
 	idxFilled   = 13
 )
 
-// ExecutionFieldCount is the exact number of fields in a documented
-// execution-notice record. Records with any other length are retained as
-// events but are not interpreted as executions.
+// ExecutionFieldCount is the number of leading fields an execution-notice
+// record must carry to be interpreted: every position this package reads lies
+// within them. A live H0STCNI0 record is wider (26 fields in the KIS sample);
+// trailing fields never move these positions, so a wider record is
+// interpreted and a shorter one is retained as an event but not interpreted.
 const ExecutionFieldCount = 14
 
 // Execution is one domestic execution notice.
@@ -94,13 +96,14 @@ func IsExecution(tr string) bool {
 type executionFieldCountError int
 
 func (e executionFieldCountError) Error() string {
-	return fmt.Sprintf("ws: execution record has %d fields, want %d", int(e), ExecutionFieldCount)
+	return fmt.Sprintf("ws: execution record has %d fields, want at least %d", int(e), ExecutionFieldCount)
 }
 
-// parseExecution maps an exactly documented record onto Execution. The caller
-// still retains every field and the raw frame when the shape is invalid.
+// parseExecution maps a record carrying at least the documented leading fields
+// onto Execution. The caller still retains every field and the raw frame when
+// the record is too short.
 func parseExecution(fields []string) (*Execution, error) {
-	if len(fields) != ExecutionFieldCount {
+	if len(fields) < ExecutionFieldCount {
 		return nil, executionFieldCountError(len(fields))
 	}
 	return &Execution{
