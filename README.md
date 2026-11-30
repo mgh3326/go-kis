@@ -111,7 +111,8 @@ Within a single process no handover is needed: after an unexpected drop the
 connection redials on a bounded exponential backoff, restores every active
 subscription in its original subscribe order, and then calls
 `Config.OnReconnect` — the signal to trigger any reconciliation the gap
-requires. A pair is restored only if it is still subscribed when its frame is
+requires; `Subscriptions` counts restores the server accepted and `Unrestored`
+the ones it did not. A pair is restored only if it is still subscribed when its frame is
 written, so an `Unsubscribe` that lands while a restore is running is never
 undone by that restore.
 
