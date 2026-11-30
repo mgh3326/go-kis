@@ -252,7 +252,7 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		c.mu.Unlock()
 		return errConnClosed
 	}
-	transport, approvalKey := c.transport, c.key
+	transport, approvalKey, generation := c.transport, c.key, c.generation
 	if trType == trTypeSubscribe {
 		c.addSubscription(tr, key)
 	} else {
@@ -265,7 +265,7 @@ func (c *Conn) request(ctx context.Context, trType, tr, key string) error {
 		// The request never reached the server, so no ACK will ever match it.
 		c.forget(wait)
 		c.dropSubscriptionOnFailure(trType, tr, key)
-		return c.notConnected(transport, err)
+		return c.notConnected(generation, err)
 	}
 	err := c.await(ctx, wait)
 	if trType == trTypeSubscribe && isRefusal(err) {
@@ -297,15 +297,18 @@ func (c *Conn) await(ctx context.Context, wait *pendingAck) error {
 }
 
 // notConnected marks a failed write as ErrNotConnected when the socket it went
-// to is no longer the connection's socket: that socket has been closed, so
-// nothing it held survives. A failure on the socket still in use (a write
-// deadline, say) says nothing about the server's state and is returned as is.
-func (c *Conn) notConnected(transport Transport, err error) error {
+// to, identified by the generation captured with it, is no longer the
+// connection's socket: that socket has been closed, so nothing it held
+// survives. A failure on the socket still in use (a write deadline, say) says
+// nothing about the server's state and is returned as is. Sockets are told
+// apart by generation, never by comparing Transport values, which an injected
+// Transport need not support.
+func (c *Conn) notConnected(generation int, err error) error {
 	if errors.Is(err, ErrNotConnected) {
 		return err
 	}
 	c.mu.Lock()
-	gone := c.closed || c.transport != transport
+	gone := c.closed || c.transport == nil || c.generation != generation
 	c.mu.Unlock()
 	if gone {
 		return fmt.Errorf("%w: %w", ErrNotConnected, err)
