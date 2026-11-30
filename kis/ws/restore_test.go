@@ -47,6 +47,18 @@ func (c *gatedClock) sleeping() bool {
 
 func (c *gatedClock) release() { close(c.open) }
 
+// eventually waits up to three seconds for cond, failing with what.
+func eventually(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func subscribeFrames(frames []wireRequest, key string) int {
 	n := 0
 	for _, frame := range frames {
@@ -100,7 +112,7 @@ func TestRestoreSkipsPairUnsubscribedMidRestore(t *testing.T) {
 		t.Fatalf("Unsubscribe %s during restore: %v", b, err)
 	}
 	restored.push(keyedAck(ws.TRQuotePrice, a, "0", "OK"))
-	waitFor(t, func() bool { return len(hook.snapshot()) == 1 }, "restore never finished")
+	eventually(t, func() bool { return len(hook.snapshot()) == 1 }, "restore never finished")
 
 	frames := restored.written()
 	if got := subscribeFrames(frames, b); got != 0 {
@@ -116,7 +128,7 @@ func TestRestoreSkipsPairUnsubscribedMidRestore(t *testing.T) {
 	// A later reconnect restores A only: B left the restore list for good.
 	restored.drop()
 	third := server.conn(t, 2)
-	waitFor(t, func() bool { return len(hook.snapshot()) == 2 }, "second restore never finished")
+	eventually(t, func() bool { return len(hook.snapshot()) == 2 }, "second restore never finished")
 	frames = third.written()
 	if len(frames) != 1 || frames[0].Body.Input.TRKey != a || frames[0].Header.TRType != "1" {
 		t.Fatalf("second restore = %+v, want only %s", frames, a)
@@ -156,7 +168,7 @@ func TestAckMatchedByTRKey(t *testing.T) {
 			errMu.Unlock()
 		}()
 		// Keep the send order fixed: A is the older waiter.
-		waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(held) >= 1 })
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(held) >= 1 }, "the first subscribe never reached the server")
 	}
 	wg.Wait()
 
@@ -184,7 +196,7 @@ func TestUnsubscribeWithoutSocketIsNotConnectedAndStaysRemoved(t *testing.T) {
 		}
 	}
 	server.conn(t, 0).drop()
-	waitFor(t, clock.sleeping, "reconnect never started its backoff")
+	eventually(t, clock.sleeping, "reconnect never started its backoff")
 
 	err := conn.Unsubscribe(context.Background(), ws.TRQuotePrice, b)
 	if !errors.Is(err, ws.ErrNotConnected) {
@@ -193,7 +205,7 @@ func TestUnsubscribeWithoutSocketIsNotConnectedAndStaysRemoved(t *testing.T) {
 
 	clock.release()
 	restored := server.conn(t, 1)
-	waitFor(t, func() bool { return len(hook.snapshot()) == 1 }, "restore never finished")
+	eventually(t, func() bool { return len(hook.snapshot()) == 1 }, "restore never finished")
 	frames := restored.written()
 	if len(frames) != 1 || frames[0].Body.Input.TRKey != a {
 		t.Fatalf("restored = %+v, want only %s", frames, a)
